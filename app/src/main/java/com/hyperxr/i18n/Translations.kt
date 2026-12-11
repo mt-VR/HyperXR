@@ -9,7 +9,7 @@ object Translations {
     fun resolve(setting: String): String {
         if (setting.isNotEmpty()) return setting
         val phone = java.util.Locale.getDefault().language
-        return if (I18n.LANGUAGES.any { it.first == phone }) phone else "pt"
+        return if (I18n.LANGUAGES.any { it.first == phone }) phone else "en"
     }
 
     @Synchronized

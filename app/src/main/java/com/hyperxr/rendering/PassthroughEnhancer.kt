@@ -51,7 +51,6 @@ class PassthroughEnhancer(private val context: Context) {
 
     private var interpreter: Interpreter? = null
     private var nnapi: NnApiDelegate? = null
-    private var gpu: org.tensorflow.lite.gpu.GpuDelegate? = null
     private val modelIn = ByteBuffer.allocateDirect(N * N * 3).order(ByteOrder.nativeOrder())
     private val modelOut = ByteBuffer.allocateDirect(N * 4 * N * 4 * 3).order(ByteOrder.nativeOrder())
 
@@ -89,54 +88,92 @@ class PassthroughEnhancer(private val context: Context) {
         GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
     }
 
-    /** NPU by name first (int8 is what NPUs run best), then NNAPI's choice, then the GPU. */
+    /** Try NPU/NNAPI first, then use the CPU. The GPU delegate is deliberately disabled
+     * because some mobile GPU drivers can segfault while TensorFlow Lite creates its interpreter.
+     */
     private fun loadModel() {
         val model = try {
-            context.assets.openFd(ASSET).use { fd -> fd.createInputStream().channel.map(FileChannel.MapMode.READ_ONLY, fd.startOffset, fd.declaredLength) }
-        } catch (t: Throwable) { device = "GPU (sem modelo)"; return }
+            context.assets.openFd(ASSET).use { fd ->
+                fd.createInputStream().channel.map(FileChannel.MapMode.READ_ONLY, fd.startOffset, fd.declaredLength)
+            }
+        } catch (t: Throwable) {
+            device = "Sem modelo (correção local)"
+            Diagnostics.log("Enhance: model unavailable (${t.message})")
+            return
+        }
+
         val accel = npuName()
         val tries = buildList {
             if (accel != null) add("NPU: $accel" to accel)
             add("NNAPI" to "")
-            add("GPU" to GPU)
+            add("CPU" to CPU)
         }
+
         for ((label, name) in tries) {
             val step = "enhance:$label"
             if (com.hyperxr.diagnostics.NativeCrashGuard.blocked(step)) continue
+
+            var candidate: Interpreter? = null
             try {
                 val opts = Interpreter.Options()
-                when (name) {
-                    GPU -> org.tensorflow.lite.gpu.GpuDelegate(org.tensorflow.lite.gpu.GpuDelegate.Options().setPrecisionLossAllowed(true)
-                        .setInferencePreference(org.tensorflow.lite.gpu.GpuDelegate.Options.INFERENCE_PREFERENCE_SUSTAINED_SPEED)).also { gpu = it; opts.addDelegate(it) }
-                    else -> {
-                        val nn = NnApiDelegate.Options().setAllowFp16(true).setUseNnapiCpu(false)
-                            .setExecutionPreference(NnApiDelegate.Options.EXECUTION_PREFERENCE_SUSTAINED_SPEED)
-                            .setCacheDir(context.cacheDir.absolutePath).setModelToken("hxenhance-esrgan-v1")
-                        if (name.isNotEmpty()) nn.setAcceleratorName(name)
-                        NnApiDelegate(nn).also { nnapi = it; opts.addDelegate(it) }
-                    }
+                if (name == CPU) {
+                    opts.setNumThreads(2)
+                } else {
+                    val nn = NnApiDelegate.Options()
+                        .setAllowFp16(true)
+                        .setUseNnapiCpu(false)
+                        .setExecutionPreference(NnApiDelegate.Options.EXECUTION_PREFERENCE_SUSTAINED_SPEED)
+                        .setCacheDir(context.cacheDir.absolutePath)
+                        .setModelToken("hxenhance-esrgan-v1")
+                    if (name.isNotEmpty()) nn.setAcceleratorName(name)
+                    NnApiDelegate(nn).also { nnapi = it; opts.addDelegate(it) }
                 }
+
                 model.rewind()
-                val i = com.hyperxr.diagnostics.NativeCrashGuard.run(step) {
-                    Interpreter(model, opts).also { modelIn.rewind(); modelOut.rewind(); it.run(modelIn, modelOut) }
+                val (created, ms) = com.hyperxr.diagnostics.NativeCrashGuard.run(step) {
+                    val instance = Interpreter(model, opts)
+                    candidate = instance
+                    modelIn.rewind()
+                    modelOut.rewind()
+                    instance.run(modelIn, modelOut)
+
+                    // Benchmark inside the crash guard too: native inference can fail after init.
+                    val t0 = System.nanoTime()
+                    modelIn.rewind()
+                    modelOut.rewind()
+                    instance.run(modelIn, modelOut)
+                    instance to ((System.nanoTime() - t0) / 1e6f)
                 }
-                // a delegate that takes the model but runs it slowly is no better than none
-                val t0 = System.nanoTime()
-                modelIn.rewind(); modelOut.rewind(); i.run(modelIn, modelOut)
-                val ms = (System.nanoTime() - t0) / 1e6f
-                if (ms > 120f) { Diagnostics.log("Enhance: $label too slow (${ms.toInt()} ms)"); i.close(); closeDelegates(); continue }
-                interpreter = i; device = label
+
+                val maxMs = if (name == CPU) 350f else 120f
+                if (ms > maxMs) {
+                    Diagnostics.log("Enhance: $label too slow (${ms.toInt()} ms)")
+                    created.close()
+                    candidate = null
+                    closeDelegates()
+                    continue
+                }
+
+                interpreter = created
+                candidate = null
+                device = label
                 Diagnostics.log("Passthrough enhancement: Real-ESRGAN on $label, ${ms.toInt()} ms")
                 return
             } catch (t: Throwable) {
+                runCatching { candidate?.close() }
+                candidate = null
                 Diagnostics.log("Enhance: $label failed (${t.message})")
                 closeDelegates()
             }
         }
-        device = "GPU (restauração sem NPU)"
+
+        device = "Sem IA (correção local)"
     }
 
-    private fun closeDelegates() { nnapi?.close(); nnapi = null; gpu?.close(); gpu = null }
+    private fun closeDelegates() {
+        runCatching { nnapi?.close() }
+        nnapi = null
+    }
 
     /**
      * GL thread, once per frame after the camera updated: every few frames (when the worker is
@@ -264,7 +301,7 @@ class PassthroughEnhancer(private val context: Context) {
 
     companion object {
         const val ASSET = "models/real_esrgan_x4v3_w8a8.tflite"
-        private const val GPU = "\u0000gpu"
+        private const val CPU = "\u0000cpu"
         /** The shrunk camera image (16:9, the usual camera texture shape). */
         const val W = 128
         const val H = 72
